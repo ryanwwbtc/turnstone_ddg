@@ -46,7 +46,6 @@ from turnstone.core.memory import (
     normalize_key,
     search_history,
     search_history_recent,
-    get_tavily_key,
     escape_like,
     fts5_query,
     register_session,
@@ -1580,9 +1579,9 @@ class ChatSession:
             "url": url,
             "question": question,
         }
-
+    
     def _prepare_web_search(self, call_id: str, args: dict) -> dict:
-        """Prepare a web search via Tavily for approval."""
+        """Prepare a web search via Playwright for approval."""
         query = (args.get("query") or "").strip()
         if not query:
             return {
@@ -1593,26 +1592,10 @@ class ChatSession:
                 "needs_approval": False,
                 "error": "Error: no query provided",
             }
-        if not get_tavily_key():
-            return {
-                "call_id": call_id,
-                "func_name": "web_search",
-                "header": "\u2717 web_search: no API key",
-                "preview": "",
-                "needs_approval": False,
-                "error": (
-                    "Error: Tavily API key not configured. "
-                    "Set it in ~/.config/turnstone/tavily_key or $TAVILY_API_KEY. "
-                    "Use web_fetch with a direct URL as an alternative."
-                ),
-            }
         try:
-            max_results = min(max(int(args.get("max_results") or 5), 1), 20)
+            max_results = min(max(int(args.get("max_results") or 5), 1), 10)
         except (ValueError, TypeError):
             max_results = 5
-        topic = args.get("topic", "general") or "general"
-        if topic not in ("general", "news", "finance"):
-            topic = "general"
         q_preview = query[:200] + ("..." if len(query) > 200 else "")
         preview = f"    {DIM}{q_preview}{RESET}"
         return {
@@ -1625,7 +1608,6 @@ class ChatSession:
             "execute": self._exec_web_search,
             "query": query,
             "max_results": max_results,
-            "topic": topic,
         }
 
     def _prepare_task(self, call_id: str, args: dict) -> dict:
@@ -2465,52 +2447,35 @@ class ChatSession:
 
         return call_id, answer
 
+
     def _exec_web_search(self, item: dict) -> tuple[str, str]:
-        """Search the web via Tavily API."""
+        """Search the web via duckduckgo-search."""
         call_id = item["call_id"]
         query = item["query"]
         max_results = item.get("max_results", 5)
-        topic = item.get("topic", "general")
-        api_key = get_tavily_key()
 
         try:
-            resp = httpx.post(
-                "https://api.tavily.com/search",
-                json={
-                    "query": query,
-                    "max_results": max_results,
-                    "topic": topic,
-                    "include_answer": True,
-                },
-                headers={"Authorization": f"Bearer {api_key}"},
-                timeout=self.tool_timeout,
-            )
-            resp.raise_for_status()
-            data = resp.json()
+            from ddgs import DDGS
+
+            with DDGS() as ddgs:
+                results = list(ddgs.text(query, max_results=max_results))
         except Exception as e:
-            msg = f"Tavily search failed: {e}"
+            msg = f"Web search failed: {e}"
             self.ui.on_error(msg)
             return call_id, msg
 
-        parts: list[str] = []
-        answer = (data.get("answer") or "").strip()
-        if answer:
-            parts.append(f"Answer: {answer}")
-
-        results = data.get("results") or []
-        if results:
+        if not results:
+            output = f"No results for '{query}'."
+        else:
             lines = []
             for i, r in enumerate(results, 1):
                 title = r.get("title", "")
-                url = r.get("url", "")
-                content = (r.get("content") or "")[:500]
-                lines.append(f"{i}. [{title}]({url})\n   {content}")
-            parts.append("\n".join(lines))
-
-        output = "\n\n".join(parts) if parts else f"No results for '{query}'."
+                url = r.get("href", "")
+                snippet = r.get("body", "")
+                lines.append(f"{i}. [{title}]({url})\n   {snippet}")
+            output = "\n".join(lines)
 
         self.ui.on_tool_result("web_search", output)
-
         return call_id, output
 
     def handle_command(self, cmd_line: str) -> bool:
