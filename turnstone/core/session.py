@@ -53,6 +53,7 @@ from turnstone.core.memory import (
     set_session_alias,
     resolve_session,
     get_session_name,
+    get_tavily_key,
     list_sessions,
     load_session_messages,
     delete_session,
@@ -2449,34 +2450,81 @@ class ChatSession:
 
 
     def _exec_web_search(self, item: dict) -> tuple[str, str]:
-        """Search the web via duckduckgo-search."""
+        """Search the web via ddgs, falling back to Tavily if available."""
         call_id = item["call_id"]
         query = item["query"]
         max_results = item.get("max_results", 5)
 
-        try:
-            from ddgs import DDGS
+        # Try ddgs first
+        last_err = None
+        for attempt in range(3):
+            try:
+                from ddgs import DDGS
+                with DDGS() as ddgs:
+                    results = list(ddgs.text(query, max_results=max_results))
+                if results:
+                    lines = []
+                    for i, r in enumerate(results, 1):
+                        title = r.get("title", "")
+                        url = r.get("href", "")
+                        snippet = r.get("body", "")
+                        lines.append(f"{i}. [{title}]({url})\n   {snippet}")
+                    output = "\n".join(lines)
+                    self.ui.on_tool_result("web_search", output)
+                    return call_id, output
+            except Exception as e:
+                last_err = e
+                if "Ratelimit" in str(e) and attempt < 2:
+                    import time
+                    delay = 2 ** (attempt + 1)
+                    self.ui.on_info(f"[web_search] rate limited, retrying in {delay}s...")
+                    time.sleep(delay)
+                    continue
+                break
 
-            with DDGS() as ddgs:
-                results = list(ddgs.text(query, max_results=max_results))
-        except Exception as e:
-            msg = f"Web search failed: {e}"
-            self.ui.on_error(msg)
-            return call_id, msg
+        # Fall back to Tavily if key is configured
+        api_key = get_tavily_key()
+        if api_key:
+            self.ui.on_info("[web_search] ddgs failed, falling back to Tavily...")
+            try:
+                resp = httpx.post(
+                    "https://api.tavily.com/search",
+                    json={
+                        "query": query,
+                        "max_results": max_results,
+                        "topic": "general",
+                        "include_answer": True,
+                    },
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    timeout=self.tool_timeout,
+                )
+                resp.raise_for_status()
+                data = resp.json()
 
-        if not results:
-            output = f"No results for '{query}'."
-        else:
-            lines = []
-            for i, r in enumerate(results, 1):
-                title = r.get("title", "")
-                url = r.get("href", "")
-                snippet = r.get("body", "")
-                lines.append(f"{i}. [{title}]({url})\n   {snippet}")
-            output = "\n".join(lines)
+                parts: list[str] = []
+                answer = (data.get("answer") or "").strip()
+                if answer:
+                    parts.append(f"Answer: {answer}")
+                results = data.get("results") or []
+                if results:
+                    lines = []
+                    for i, r in enumerate(results, 1):
+                        title = r.get("title", "")
+                        url = r.get("url", "")
+                        content = (r.get("content") or "")[:500]
+                        lines.append(f"{i}. [{title}]({url})\n   {content}")
+                    parts.append("\n".join(lines))
+                output = "\n\n".join(parts) if parts else f"No results for '{query}'."
+                self.ui.on_tool_result("web_search", output)
+                return call_id, output
+            except Exception as e:
+                msg = f"Web search failed (ddgs: {last_err}, tavily: {e})"
+                self.ui.on_error(msg)
+                return call_id, msg
 
-        self.ui.on_tool_result("web_search", output)
-        return call_id, output
+        msg = f"Web search failed: {last_err}"
+        self.ui.on_error(msg)
+        return call_id, msg
 
     def handle_command(self, cmd_line: str) -> bool:
         """Handle slash commands. Returns True if should exit."""
